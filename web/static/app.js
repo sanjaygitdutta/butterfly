@@ -9,8 +9,15 @@ let lastHeaderTab = null;
 let lastHeaderCombosKey = "";
 let lastBodyStructureKey = "";
 
-// Feed mode preference stored in localStorage for stateless serverless (Vercel)
-let forcedSimMode = localStorage.getItem("butterfly_feed_mode") === "sim";
+// Always start in Live mode when opening/refreshing the dashboard.
+// Users can still toggle to Simulator for the current session via 'Switch to Sim'.
+let forcedSimMode = false;
+try { localStorage.removeItem("butterfly_feed_mode"); } catch (e) {}
+
+function isLocalhostHost() {
+  const h = window.location.hostname;
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
+}
 
 // Chained setTimeout polling state (prevents overlapping in-flight requests)
 let pollTimerId = null;
@@ -180,6 +187,11 @@ function stopHttpPolling() {
 function startHttpPolling() {
   stopHttpPolling();
   const gen = pollGeneration;
+  const st = document.getElementById("ws-status");
+  if (st && !lastData) {
+    st.textContent = forcedSimMode ? "Loading Simulator..." : "Loading Upstox Live...";
+    st.style.color = "#38bdf8";
+  }
   console.log("Using HTTP polling for matrix updates...");
 
   const pollOnce = async () => {
@@ -221,6 +233,13 @@ function startHttpPolling() {
 }
 
 function connectWebSocket() {
+  // On Vercel / remote HTTPS hosts, start HTTP polling immediately (zero WS delay or empty serverless socket)
+  if (!isLocalhostHost()) {
+    wsConnected = false;
+    startHttpPolling();
+    return;
+  }
+
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   try {
     ws = new WebSocket(`${protocol}//${window.location.host}/ws`);

@@ -664,6 +664,12 @@ if _is_vercel_env():
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    # On Vercel serverless, reject WebSockets so clients immediately use
+    # isolated /api/matrix-state HTTP polling with UPSTOX_ANALYTICS_TOKEN.
+    if _is_vercel_env():
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
     active_connections.append(websocket)
     try:
