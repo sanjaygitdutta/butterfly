@@ -17,19 +17,19 @@ def main():
     parser = argparse.ArgumentParser(description="Fractal 6-Leg Butterfly Real-Time Pricing Engine")
     parser.add_argument("--mode", choices=["sim", "upstox"], default="sim", help="Feed mode: sim (realistic simulator) or upstox (live broker)")
     parser.add_argument("--expiry", choices=["current", "next"], default="current", help="Expiry to display: current or next")
-    parser.add_argument("--token", default=upstox_config.access_token, help="Upstox Access Token")
+    parser.add_argument("--token", default=upstox_config.best_token, help="Upstox Analytics or Access Token")
     parser.add_argument("--interval", type=float, default=0.5, help="Refresh interval in seconds")
     args = parser.parse_args()
 
     console = Console()
     console.print("[bold green]Initializing Pricing Engine...[/bold green]")
 
-    matrix = PricingMatrix()
+    spot_val = engine_config.default_spot
+    matrix = PricingMatrix(initial_spot=spot_val)
     req = matrix.get_required_strikes()
     required_strikes = req["current"].union(req["next"])
 
-    feed_type = "Simulator (NIFTY ~23135)"
-    spot_val = 23135.4
+    feed_type = f"Simulator (NIFTY ~{int(spot_val)})"
 
     if args.mode == "upstox":
         if not args.token:
@@ -38,14 +38,21 @@ def main():
             console.print("Falling back to Simulator mode...\n")
             args.mode = "sim"
         else:
-            feed_type = "Upstox Live WebSocket"
-            feed = UpstoxMarketFeed(access_token=args.token, required_strikes=required_strikes)
+            feed_type = "Upstox Live"
+            feed = UpstoxMarketFeed(
+                access_token=args.token,
+                required_strikes=required_strikes,
+                matrix=matrix,
+            )
 
     if args.mode == "sim":
         feed = SimulatorFeed(required_strikes=required_strikes, initial_spot=spot_val, tick_interval=args.interval)
 
     # Attach feed callbacks
     def on_batch(quotes):
+        live_spot = getattr(feed, "spot", 0.0)
+        if live_spot > 0:
+            matrix.set_spot(live_spot)
         matrix.update_quotes_batch(quotes)
         matrix.recompute_all()
 

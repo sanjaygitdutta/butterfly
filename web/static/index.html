@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>6L butterfly</title>
-  <link rel="stylesheet" href="/static/style.css?v=3.1">
+  <link rel="stylesheet" href="/static/style.css?v=4.2">
 </head>
 <body>
 
@@ -16,11 +16,11 @@
     <div class="market-ticker">
       <div class="ticker-item">
         <span class="ticker-label">NIFTY 50 Spot</span>
-        <span id="spot-price" class="ticker-value">23,135.40</span>
+        <span id="spot-price" class="ticker-value">--</span>
       </div>
       <div class="ticker-item">
         <span class="ticker-label">Current ATM (±10 Window)</span>
-        <span id="atm-strike" class="ticker-value" style="color: #fbbf24;">23,150</span>
+        <span id="atm-strike" class="ticker-value" style="color: #fbbf24;">--</span>
       </div>
       <div class="ticker-item">
         <span class="ticker-label">Feed Status</span>
@@ -39,7 +39,7 @@
       <span id="auth-alert-msg">Upstox Access Token Expired (401 Unauthorized). Switched to Simulator Feed.</span>
     </div>
     <div class="auth-alert-actions">
-      <a href="/login" class="login-upstox-link" target="_blank">Login to Upstox (Generate Today's Token)</a>
+      <a href="/login" class="login-upstox-link">Login to Upstox (Generate Today's Token)</a>
     </div>
   </div>
 
@@ -47,7 +47,7 @@
   <div id="market-closed-banner" class="auth-alert-banner" style="display: none; background: rgba(245, 158, 11, 0.12); border-color: #f59e0b;">
     <div class="auth-alert-left">
       <span class="auth-alert-icon" style="color: #fbbf24;">Notice:</span>
-      <span style="color: #fde68a;">NSE Market is closed (Trading hours: 9:15 AM - 3:30 PM IST). Upstox live order depth is inactive off-market, so live prices are blank. Click 'Switch to Simulator' to test with active option prices anytime.</span>
+      <span style="color: #fde68a;">NSE Market is closed (Trading hours: 9:15 AM - 3:30 PM IST). Displaying official closing LTP quotes from Upstox. Click 'Switch to Simulator' to test with animated live ticks anytime.</span>
     </div>
     <div class="auth-alert-actions">
       <button class="feed-toggle-btn" onclick="toggleFeedMode()" style="background: #2563eb; color: #fff; font-size: 0.8rem; padding: 4px 12px; cursor: pointer;">Switch to Simulator</button>
@@ -62,7 +62,7 @@
     <div style="display: flex; gap: 10px; align-items: center;">
       <span class="badge" style="background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; color: #34d399; font-size: 0.75rem; padding: 4px 10px; border-radius: 4px; display: inline-flex; align-items: center; gap: 6px;">
         <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#10b981; box-shadow:0 0 6px #10b981;"></span>
-        <strong>Glowing Emerald SCmp:</strong> High Level / Sell Signal
+        <strong>Glowing Emerald SCmp:</strong> ATM Sell Signal (Target Hit)
       </span>
       <span class="badge" style="background: rgba(245, 158, 11, 0.15); border: 1px solid #f59e0b; color: #fbbf24; font-size: 0.75rem; padding: 4px 10px; border-radius: 4px;">
         <strong>Yellow Row:</strong> ATM Center
@@ -71,6 +71,12 @@
         <strong>Cyan Row:</strong> Clicked Strike
       </span>
     </div>
+  </div>
+
+  <!-- Active ATM Sell Signals Banner (Shown only when any target combo hits at ATM) -->
+  <div id="sell-signals-banner" class="sell-signals-banner" style="display: none;">
+    <span class="sell-signals-title"><strong>ATM SELL SIGNALS:</strong></span>
+    <div id="sell-signals-list" class="sell-signals-list"></div>
   </div>
 
   <!-- Live Churning Bar -->
@@ -215,6 +221,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.1"></script>
+  <script src="/static/app.js?v=4.2"></script>
 </body>
 </html>

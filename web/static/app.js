@@ -1,14 +1,51 @@
 let currentTab = "current";
 let ws = null;
+let wsConnected = false;
+let wsRetryCount = 0;
 let lastData = null;
 let selectedStrike = null;
 let selectedChurnCombo = "500/200";
 let lastHeaderTab = null;
 let lastHeaderCombosKey = "";
+let lastBodyStructureKey = "";
 
-// Feed mode preference: stored in localStorage so it survives page reloads
-// and works on stateless serverless (Vercel) where server-side state resets each request.
+// Feed mode preference stored in localStorage for stateless serverless (Vercel)
 let forcedSimMode = localStorage.getItem("butterfly_feed_mode") === "sim";
+
+// Chained setTimeout polling state (prevents overlapping in-flight requests)
+let pollTimerId = null;
+let pollGeneration = 0;
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatNum(val) {
+  return (val !== null && val !== undefined && typeof val === "number" && !Number.isNaN(val))
+    ? val.toFixed(2)
+    : "-";
+}
+
+function getEffectiveModeParam() {
+  // Respect explicit Simulator choice; otherwise request 'live' so the server can
+  // automatically use UPSTOX_ANALYTICS_TOKEN (1-year token) or browser OAuth token.
+  return forcedSimMode ? "sim" : "live";
+}
+
+function buildApiHeaders() {
+  const headers = { "Accept": "application/json" };
+  const storedToken = localStorage.getItem("upstox_access_token");
+  if (!forcedSimMode && storedToken) {
+    // Pass token in header so it is never logged in URL query strings
+    headers["X-Upstox-Token"] = storedToken;
+  }
+  return headers;
+}
 
 function changeChurnCombo(combo) {
   if (!combo) return;
@@ -18,7 +55,7 @@ function changeChurnCombo(combo) {
 
   const labelEl = document.getElementById("churn-banner-label");
   if (labelEl) {
-    labelEl.innerHTML = `<strong>Live Churning Tracker (${selectedChurnCombo}):</strong>`;
+    labelEl.innerHTML = `<strong>Live Churning Tracker (${escapeHtml(selectedChurnCombo)}):</strong>`;
   }
 
   if (lastData) {
@@ -50,13 +87,14 @@ function renderQuickPills(combos) {
 
   let pillsHtml = "";
   combos.forEach(c => {
+    const safeC = escapeHtml(c);
     const isActive = (c === selectedChurnCombo);
     pillsHtml += `
       <button class="churn-quick-pill ${isActive ? 'active' : ''}" 
-              data-combo="${c}" 
-              onclick="changeChurnCombo('${c}')" 
-              title="Switch Churning column to ${c}">
-        ${c}
+              data-combo="${safeC}" 
+              onclick="changeChurnCombo('${safeC}')" 
+              title="Switch Churning column to ${safeC}">
+        ${safeC}
       </button>
     `;
   });
@@ -79,13 +117,14 @@ function renderHeader(combos) {
   let subHeaderHtml = `<tr>`;
 
   combos.forEach(combo => {
+    const safeCombo = escapeHtml(combo);
     const isActive = (combo === selectedChurnCombo);
     topHeaderHtml += `
       <th colspan="2" class="group-header combo-clickable-header ${isActive ? 'active-combo-header' : ''}" 
-          data-combo="${combo}" 
-          onclick="changeChurnCombo('${combo}')" 
-          title="Click to switch Churning to ${combo}">
-        ${combo}
+          data-combo="${safeCombo}" 
+          onclick="changeChurnCombo('${safeCombo}')" 
+          title="Click to switch Churning to ${safeCombo}">
+        ${safeCombo}
       </th>
     `;
     subHeaderHtml += `<th>BCmp</th><th>SCmp</th>`;
@@ -96,7 +135,11 @@ function renderHeader(combos) {
   }
 
   // Churning column header is shown for BOTH Current and Next Expiries
-  const optionsHtml = combos.map(c => `<option value="${c}" ${c === selectedChurnCombo ? 'selected' : ''}>${c}</option>`).join("");
+  const optionsHtml = combos.map(c => {
+    const safeC = escapeHtml(c);
+    return `<option value="${safeC}" ${c === selectedChurnCombo ? 'selected' : ''}>${safeC}</option>`;
+  }).join("");
+
   topHeaderHtml += `
     <th class="group-header churn-header-col">
       Churning
@@ -126,44 +169,55 @@ function selectStrike(strike) {
   }
 }
 
-let wsRetryCount = 0;
-let httpPollingInterval = null;
+function stopHttpPolling() {
+  pollGeneration++;
+  if (pollTimerId !== null) {
+    clearTimeout(pollTimerId);
+    pollTimerId = null;
+  }
+}
 
 function startHttpPolling() {
-  if (httpPollingInterval) return;
-  console.log("WebSocket unavailable, falling back to HTTP polling...");
-  const poll = async () => {
+  stopHttpPolling();
+  const gen = pollGeneration;
+  console.log("Using HTTP polling for matrix updates...");
+
+  const pollOnce = async () => {
+    if (gen !== pollGeneration || wsConnected) return;
+
+    const modeParam = getEffectiveModeParam();
+    const delayMs = modeParam === "live" ? 2000 : 1000;
+
     try {
-      // Build query params:
-      //   ?mode=sim  → user chose simulator
-      //   ?token=T   → user has a valid Upstox token (from OAuth login → localStorage)
-      const params = new URLSearchParams();
-      const storedToken = localStorage.getItem("upstox_access_token");
-      if (forcedSimMode) {
-        params.set("mode", "sim");
-      } else if (storedToken) {
-        params.set("mode", "live");
-        params.set("token", storedToken);
-      }
-      const qs = params.toString() ? "?" + params.toString() : "";
-      const res = await fetch(`/api/matrix-state${qs}`);
+      const res = await fetch(`/api/matrix-state?mode=${encodeURIComponent(modeParam)}`, {
+        method: "GET",
+        headers: buildApiHeaders(),
+        cache: "no-store"
+      });
+      if (gen !== pollGeneration || wsConnected) return;
+
       if (res.ok) {
         const data = await res.json();
         lastData = data;
-        updateDashboard(data);
-        // If server says token is invalid/expired, clear it so user gets login prompt
-        if (data.auth_error && data.auth_error.includes("Token invalid")) {
+
+        // Only clear stored token when Upstox explicitly returned HTTP 401/403 (token_expired)
+        if (data.token_expired === true) {
           localStorage.removeItem("upstox_access_token");
           localStorage.setItem("butterfly_feed_mode", "sim");
           forcedSimMode = true;
         }
+        updateDashboard(data);
       }
     } catch (e) {
       console.warn("Polling error:", e);
     }
+
+    if (gen === pollGeneration && !wsConnected) {
+      pollTimerId = setTimeout(pollOnce, delayMs);
+    }
   };
-  poll();
-  httpPollingInterval = setInterval(poll, 1000);
+
+  pollOnce();
 }
 
 function connectWebSocket() {
@@ -171,16 +225,15 @@ function connectWebSocket() {
   try {
     ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
   } catch (e) {
+    wsConnected = false;
     startHttpPolling();
     return;
   }
 
   ws.onopen = () => {
+    wsConnected = true;
     wsRetryCount = 0;
-    if (httpPollingInterval) {
-      clearInterval(httpPollingInterval);
-      httpPollingInterval = null;
-    }
+    stopHttpPolling();
     const st = document.getElementById("ws-status");
     if (st) {
       st.textContent = "Connected (Live)";
@@ -195,6 +248,7 @@ function connectWebSocket() {
   };
 
   ws.onclose = () => {
+    wsConnected = false;
     wsRetryCount++;
     if (wsRetryCount >= 2) {
       startHttpPolling();
@@ -204,7 +258,8 @@ function connectWebSocket() {
   };
 
   ws.onerror = () => {
-    ws.close();
+    wsConnected = false;
+    if (ws) ws.close();
   };
 }
 
@@ -213,6 +268,7 @@ function switchTab(tab) {
   document.getElementById("tab-current").classList.toggle("active", tab === "current");
   document.getElementById("tab-next").classList.toggle("active", tab === "next");
   lastHeaderTab = null;
+  lastBodyStructureKey = "";
 
   if (lastData) {
     const combos = (tab === "current") ? lastData.combos_current : lastData.combos_next;
@@ -220,7 +276,7 @@ function switchTab(tab) {
       selectedChurnCombo = (tab === "current") ? "500/200" : combos[0];
       const labelEl = document.getElementById("churn-banner-label");
       if (labelEl) {
-        labelEl.innerHTML = `<strong>Live Churning Tracker (${selectedChurnCombo}):</strong>`;
+        labelEl.innerHTML = `<strong>Live Churning Tracker (${escapeHtml(selectedChurnCombo)}):</strong>`;
       }
     }
     updateChurnLeaderboard(lastData);
@@ -236,24 +292,77 @@ function updateChurnLeaderboard(data) {
     ? data.churn_leaderboards[selectedChurnCombo]
     : (data.churn_leaderboard || []);
 
+  const safeCombo = escapeHtml(selectedChurnCombo);
   let chipsHtml = "";
   items.forEach(item => {
     if (item.churn_count > 0 || item.price_range > 0 || (item.max_price && item.max_price > 0)) {
       const dirSymbol = item.current_direction === "UP" ? "▲" : (item.current_direction === "DOWN" ? "▼" : "");
-      const dirClass = item.current_direction === "UP" ? "dir-up" : "dir-down";
+      const dirClass = item.current_direction === "UP" ? "dir-up" : (item.current_direction === "DOWN" ? "dir-down" : "");
       chipsHtml += `
-        <div class="churn-chip" onclick="openChurnModal(${item.strike}, '${selectedChurnCombo}')" title="Click to view full churn log for strike ${item.strike} (${selectedChurnCombo})">
-          <strong>Strike ${item.strike}</strong>
-          <span class="churn-count-badge">${item.churn_count} Churns</span>
-          <span class="churn-range-text">[${item.min_price} ⇄ ${item.max_price}]</span>
-          <span style="font-size: 0.75rem; color: #94a3b8;">(Δ ${item.price_range})</span>
+        <div class="churn-chip" onclick="openChurnModal(${Number(item.strike)}, '${safeCombo}')" title="Click to view full churn log for strike ${Number(item.strike)} (${safeCombo})">
+          <strong>Strike ${Number(item.strike)}</strong>
+          <span class="churn-count-badge">${Number(item.churn_count)} Churns</span>
+          <span class="churn-range-text">[${Number(item.min_price).toFixed(2)} ⇄ ${Number(item.max_price).toFixed(2)}]</span>
+          <span style="font-size: 0.75rem; color: #94a3b8;">(Δ ${Number(item.price_range).toFixed(2)})</span>
           <span class="${dirClass}">${dirSymbol}</span>
         </div>
       `;
     }
   });
 
-  churnContainer.innerHTML = chipsHtml || `<span class="churn-empty">Tracking live round-trip swings across strikes for ${selectedChurnCombo}...</span>`;
+  churnContainer.innerHTML = chipsHtml || `<span class="churn-empty">Tracking live round-trip swings across strikes for ${safeCombo}...</span>`;
+}
+
+function syncToggleButton(data) {
+  const btn = document.getElementById("btn-toggle-feed");
+  if (!btn) return;
+
+  const isLive = !!(data && data.feed_mode && data.feed_mode.includes("Upstox Live"));
+  const isExpired = !!(data && data.token_expired);
+  const hasServerToken = !!(data && data.server_token_configured);
+  const storedToken = localStorage.getItem("upstox_access_token");
+
+  if (isLive) {
+    btn.textContent = "Switch to Sim";
+    btn.style.background = "#10b981";
+    btn.style.color = "#fff";
+  } else if (isExpired || (!wsConnected && !storedToken && !hasServerToken)) {
+    btn.textContent = "Login Upstox (Live)";
+    btn.style.background = "#2563eb";
+    btn.style.color = "#fff";
+  } else {
+    btn.textContent = "Switch to Live";
+    btn.style.background = "#2563eb";
+    btn.style.color = "#fff";
+  }
+}
+
+function updateSellSignalsBanner(data) {
+  const banner = document.getElementById("sell-signals-banner");
+  const listEl = document.getElementById("sell-signals-list");
+  if (!banner || !listEl) return;
+
+  const signals = Array.isArray(data.sell_signals) ? data.sell_signals : [];
+  if (signals.length === 0) {
+    banner.style.display = "none";
+    listEl.innerHTML = "";
+    return;
+  }
+
+  let html = "";
+  signals.forEach(sig => {
+    const [gap, wing] = String(sig.combo).split(" ")[0].split("/").map(Number);
+    const safeCombo = escapeHtml(sig.combo);
+    const safeTarget = escapeHtml(sig.target_label || "");
+    const safeSection = escapeHtml(sig.section || "current");
+    html += `
+      <span class="sell-signal-chip" onclick="if (currentTab !== '${safeSection}') switchTab('${safeSection}'); openStrategyModal(${Number(sig.strike)}, ${gap}, ${wing});" title="Click to inspect 6-leg strategy for ${safeCombo} at ATM ${Number(sig.strike)}">
+        SELL ${safeCombo} @ ATM ${Number(sig.strike)} | SCmp ${Number(sig.scmp).toFixed(2)} (Target ${safeTarget})
+      </span>
+    `;
+  });
+  listEl.innerHTML = html;
+  banner.style.display = "flex";
 }
 
 function updateDashboard(data) {
@@ -261,7 +370,7 @@ function updateDashboard(data) {
   if (data.spot) {
     const spotEl = document.getElementById("spot-price");
     const formattedSpot = data.spot.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    if (spotEl.textContent !== formattedSpot) {
+    if (spotEl && spotEl.textContent !== formattedSpot) {
       spotEl.textContent = formattedSpot;
       spotEl.classList.remove("flash-spot");
       void spotEl.offsetWidth;
@@ -289,13 +398,13 @@ function updateDashboard(data) {
 
       if (!isMarketOpen) {
         if (wsStatus) {
-          wsStatus.textContent = "Market Closed (No Live Ticks)";
+          wsStatus.textContent = "Market Closed (Closing LTP)";
           wsStatus.style.color = "#f59e0b";
         }
         if (mktBanner) mktBanner.style.display = "flex";
       } else {
         if (wsStatus) {
-          wsStatus.textContent = "Upstox Live (Active)";
+          wsStatus.textContent = wsConnected ? "Upstox Live (WS)" : "Upstox Live (REST)";
           wsStatus.style.color = "#10b981";
         }
         if (mktBanner) mktBanner.style.display = "none";
@@ -309,6 +418,8 @@ function updateDashboard(data) {
       if (mktBanner) mktBanner.style.display = "none";
     }
   }
+
+  syncToggleButton(data);
 
   // Update Auth / Fallback Banner
   const authBanner = document.getElementById("auth-alert-banner");
@@ -326,7 +437,7 @@ function updateDashboard(data) {
   if (data.atm_strike) {
     const atmEl = document.getElementById("atm-strike");
     const formattedAtm = data.atm_strike.toLocaleString();
-    if (atmEl.textContent !== formattedAtm) {
+    if (atmEl && atmEl.textContent !== formattedAtm) {
       atmEl.textContent = formattedAtm;
       atmEl.classList.remove("flash-spot");
       void atmEl.offsetWidth;
@@ -334,108 +445,172 @@ function updateDashboard(data) {
     }
   }
 
-  // Update Live Churn Leaderboard
+  // Update Active ATM Sell Signals, Live Churn Leaderboard & Table
+  updateSellSignalsBanner(data);
   updateChurnLeaderboard(data);
-
   renderTable(data);
+}
+
+function buildChurnCellHtml(row) {
+  const cCount = row[`${selectedChurnCombo}_churn_count`] ?? row["churn_count"] ?? 0;
+  const cRange = row[`${selectedChurnCombo}_churn_range`] ?? row["churn_range"] ?? 0;
+  const cMin = typeof row[`${selectedChurnCombo}_churn_min`] === "number" ? row[`${selectedChurnCombo}_churn_min`] : (typeof row["churn_min"] === "number" ? row["churn_min"] : 0);
+  const cMax = typeof row[`${selectedChurnCombo}_churn_max`] === "number" ? row[`${selectedChurnCombo}_churn_max`] : (typeof row["churn_max"] === "number" ? row["churn_max"] : 0);
+  const cPhase = row[`${selectedChurnCombo}_churn_phase`] || row["churn_phase"] || "INITIALIZING";
+
+  let phaseBadge = '<span class="churn-phase-pill phase-idle">-</span>';
+  if (cPhase === "AT_HIGH") {
+    phaseBadge = '<span class="churn-phase-pill phase-high">▲AT HIGH</span>';
+  } else if (cPhase === "DROPPING_TO_LOW") {
+    phaseBadge = '<span class="churn-phase-pill phase-dropping">▼TO LOW</span>';
+  } else if (cPhase === "AT_LOW") {
+    phaseBadge = '<span class="churn-phase-pill phase-low">●HIT LOW</span>';
+  }
+
+  if (cCount > 0 || cRange > 0 || cMax > 0) {
+    return `
+      <div class="churn-cell-layout">
+        <span class="churn-count-badge" title="${cCount} Completed Churns (Highest to Lowest Level)">${cCount}x</span>
+        <span class="churn-range-text">${cMin.toFixed(2)} ⇄ ${cMax.toFixed(2)}</span>
+        ${phaseBadge}
+      </div>
+    `;
+  }
+  return '<span style="color: #475569; font-size: 0.75rem;">-</span>';
 }
 
 function renderTable(data) {
   const combos = currentTab === "current" ? data.combos_current : data.combos_next;
   const rows = currentTab === "current" ? data.current : data.next;
+  if (!combos || !rows) return;
 
   renderHeader(combos);
 
   const tbody = document.getElementById("matrix-tbody");
+  const strikesKey = rows.map(r => `${r.Strike}:${r.is_atm ? 1 : 0}:${r.offset_from_atm}`).join(",");
+  const structureKey = `${currentTab}|${combos.join(",")}|${strikesKey}`;
+
+  // Fast in-place update when row strikes and columns have not changed
+  // Eliminates hover flicker and dropped clicks during 500ms-1000ms ticks
+  if (lastBodyStructureKey === structureKey && tbody.rows.length === rows.length) {
+    const safeChurnCombo = escapeHtml(selectedChurnCombo);
+    rows.forEach((row, rIdx) => {
+      const tr = tbody.rows[rIdx];
+      const strike = row["Strike"];
+      const isAtm = !!row["is_atm"];
+      const isSelected = (selectedStrike !== null && Number(strike) === Number(selectedStrike));
+
+      let rowClass = "";
+      if (isAtm && isSelected) rowClass = "atm-row selected-row";
+      else if (isAtm) rowClass = "atm-row";
+      else if (isSelected) rowClass = "selected-row";
+      if (tr.className !== rowClass) tr.className = rowClass;
+
+      const strikeCell = tr.cells[0];
+      const strikeClass = `strike-col${isAtm ? ' atm-strike-col' : ''}${isSelected ? ' selected-strike-col' : ''}`;
+      if (strikeCell.className !== strikeClass) strikeCell.className = strikeClass;
+
+      let cIdx = 1;
+      combos.forEach(combo => {
+        const bcmp = row[`${combo}_BCmp`];
+        const scmp = row[`${combo}_SCmp`];
+        const isPeak = !!row[`${combo}_SCmp_Peak`];
+        const sellTarget = row[`${combo}_Sell_Target`];
+
+        const bcmpStr = formatNum(bcmp);
+        const scmpStr = formatNum(scmp);
+
+        const bCell = tr.cells[cIdx++];
+        if (bCell.textContent !== bcmpStr) bCell.textContent = bcmpStr;
+
+        const sCell = tr.cells[cIdx++];
+        const peakClass = isPeak ? "scmp-cell scmp-peak-alert" : "scmp-cell";
+        if (sCell.className !== peakClass) sCell.className = peakClass;
+        if (sCell.textContent !== scmpStr) sCell.textContent = scmpStr;
+        const scmpTitle = isPeak
+          ? `ATM SELL SIGNAL: ${combo} at ATM ${strike} hit SCmp ${scmpStr} (Target: ${sellTarget})!`
+          : (isAtm && sellTarget
+            ? `Click to inspect 6-leg strategy (SCmp: ${scmpStr} | ATM Sell Target: ${sellTarget})`
+            : `Click to inspect 6-leg strategy (SCmp: ${scmpStr})`);
+        if (sCell.title !== scmpTitle) sCell.title = scmpTitle;
+      });
+
+      if (currentTab === "current") {
+        const strdCell = tr.cells[cIdx++];
+        const strdStr = formatNum(row["Straddle"]);
+        if (strdCell.textContent !== strdStr) strdCell.textContent = strdStr;
+      }
+
+      const churnCell = tr.cells[cIdx];
+      churnCell.setAttribute("onclick", `openChurnModal(${Number(strike)}, '${safeChurnCombo}')`);
+      churnCell.title = `Click to view completed churn log for strike ${strike} (${selectedChurnCombo})`;
+      const newChurnHtml = buildChurnCellHtml(row);
+      if (churnCell.dataset.lastHtml !== newChurnHtml) {
+        churnCell.innerHTML = newChurnHtml;
+        churnCell.dataset.lastHtml = newChurnHtml;
+      }
+    });
+    return;
+  }
+
+  // Structural rebuild (first load, tab switch, or ATM shift)
+  lastBodyStructureKey = structureKey;
+  const safeChurnCombo = escapeHtml(selectedChurnCombo);
   let bodyHtml = "";
+
   rows.forEach(row => {
     const strike = row["Strike"];
     const isAtm = !!row["is_atm"];
     const isSelected = (selectedStrike !== null && Number(strike) === Number(selectedStrike));
     const offset = row["offset_from_atm"];
-    const offsetBadge = isAtm ? '<span class="atm-badge">ATM</span>' : (offset !== undefined ? `<span class="offset-badge">${offset > 0 ? '+' : ''}${offset}</span>` : '');
+    const offsetBadge = isAtm
+      ? '<span class="atm-badge">ATM</span>'
+      : (offset !== undefined ? `<span class="offset-badge">${offset > 0 ? '+' : ''}${offset}</span>` : '');
 
     let rowClass = "";
-    if (isAtm && isSelected) {
-      rowClass = "atm-row selected-row";
-    } else if (isAtm) {
-      rowClass = "atm-row";
-    } else if (isSelected) {
-      rowClass = "selected-row";
-    }
+    if (isAtm && isSelected) rowClass = "atm-row selected-row";
+    else if (isAtm) rowClass = "atm-row";
+    else if (isSelected) rowClass = "selected-row";
 
     bodyHtml += `<tr class="${rowClass}">
-      <td class="strike-col ${isAtm ? 'atm-strike-col' : ''} ${isSelected ? 'selected-strike-col' : ''}" onclick="selectStrike(${strike})" title="Click to highlight strike ${strike}">
-        ${strike} ${offsetBadge}
+      <td class="strike-col${isAtm ? ' atm-strike-col' : ''}${isSelected ? ' selected-strike-col' : ''}" onclick="selectStrike(${Number(strike)})" title="Click to highlight strike ${Number(strike)}">
+        ${Number(strike)} ${offsetBadge}
       </td>`;
 
     combos.forEach(combo => {
       const bcmp = row[`${combo}_BCmp`];
       const scmp = row[`${combo}_SCmp`];
       const isPeak = !!row[`${combo}_SCmp_Peak`];
-      const scmpMax = row[`${combo}_SCmp_Max`];
-      const scmpMin = row[`${combo}_SCmp_Min`];
+      const sellTarget = row[`${combo}_Sell_Target`];
 
-      const bcmpStr = (typeof bcmp === "number") ? bcmp.toFixed(2) : (bcmp || "-");
-      const scmpStr = (typeof scmp === "number") ? scmp.toFixed(2) : (scmp || "-");
+      const bcmpStr = formatNum(bcmp);
+      const scmpStr = formatNum(scmp);
 
       const [gap, wing] = combo.split(" ")[0].split("/").map(Number);
       const peakClass = isPeak ? "scmp-cell scmp-peak-alert" : "scmp-cell";
       const scmpTitle = isPeak
-        ? `SCMP AT HIGH LEVEL / SELL SIGNAL: CMP (${scmpStr}) is at peak resistance [Range: ${scmpMin} - ${scmpMax}]! Optimal Sell / Credit zone.`
-        : `Click to inspect 6-leg strategy (SCmp: ${scmpStr})`;
+        ? `ATM SELL SIGNAL: ${combo} at ATM ${strike} hit SCmp ${scmpStr} (Target: ${sellTarget})!`
+        : (isAtm && sellTarget
+          ? `Click to inspect 6-leg strategy (SCmp: ${scmpStr} | ATM Sell Target: ${sellTarget})`
+          : `Click to inspect 6-leg strategy (SCmp: ${scmpStr})`);
 
       bodyHtml += `
-        <td class="bcmp-cell" onclick="openStrategyModal(${strike}, ${gap}, ${wing})">${bcmpStr}</td>
-        <td class="${peakClass}" onclick="openStrategyModal(${strike}, ${gap}, ${wing})" title="${scmpTitle}">${scmpStr}</td>
+        <td class="bcmp-cell" onclick="openStrategyModal(${Number(strike)}, ${gap}, ${wing})">${bcmpStr}</td>
+        <td class="${peakClass}" onclick="openStrategyModal(${Number(strike)}, ${gap}, ${wing})" title="${escapeHtml(scmpTitle)}">${scmpStr}</td>
       `;
     });
 
     if (currentTab === "current") {
-      const strd = row["Straddle"];
-      const strdStr = (typeof strd === "number") ? strd.toFixed(2) : (strd || "-");
-
-      bodyHtml += `
-        <td class="straddle-cell">${strdStr}</td>
-      `;
+      const strdStr = formatNum(row["Straddle"]);
+      bodyHtml += `<td class="straddle-cell">${strdStr}</td>`;
     }
 
-    // Churn column cell for selectedChurnCombo (shown for BOTH current and next expiries)
-    const cCount = row[`${selectedChurnCombo}_churn_count`] ?? row["churn_count"] ?? 0;
-    const cRange = row[`${selectedChurnCombo}_churn_range`] ?? row["churn_range"] ?? 0;
-    const cMin = typeof row[`${selectedChurnCombo}_churn_min`] === "number" ? row[`${selectedChurnCombo}_churn_min`] : (typeof row["churn_min"] === "number" ? row["churn_min"] : 0);
-    const cMax = typeof row[`${selectedChurnCombo}_churn_max`] === "number" ? row[`${selectedChurnCombo}_churn_max`] : (typeof row["churn_max"] === "number" ? row["churn_max"] : 0);
-    const cPhase = row[`${selectedChurnCombo}_churn_phase`] || row["churn_phase"] || "INITIALIZING";
-
-    let phaseBadge = '<span class="churn-phase-pill phase-idle">-</span>';
-    if (cPhase === "AT_HIGH") {
-      phaseBadge = '<span class="churn-phase-pill phase-high">▲AT HIGH</span>';
-    } else if (cPhase === "DROPPING_TO_LOW") {
-      phaseBadge = '<span class="churn-phase-pill phase-dropping">▼TO LOW</span>';
-    } else if (cPhase === "AT_LOW") {
-      phaseBadge = '<span class="churn-phase-pill phase-low">●HIT LOW</span>';
-    }
-
-    let churnCellContent = '<span style="color: #475569; font-size: 0.75rem;">-</span>';
-    if (cCount > 0 || cRange > 0 || cMax > 0) {
-      const minStr = cMin.toFixed(2);
-      const maxStr = cMax.toFixed(2);
-      churnCellContent = `
-        <div class="churn-cell-layout">
-          <span class="churn-count-badge" title="${cCount} Completed Churns (Highest to Lowest Level)">${cCount}x</span>
-          <span class="churn-range-text">${minStr} ⇄ ${maxStr}</span>
-          ${phaseBadge}
-        </div>
-      `;
-    }
-
+    const churnCellContent = buildChurnCellHtml(row);
     bodyHtml += `
-      <td class="churn-table-col" onclick="openChurnModal(${strike}, '${selectedChurnCombo}')" title="Click to view completed churn log for strike ${strike} (${selectedChurnCombo})">
+      <td class="churn-table-col" onclick="openChurnModal(${Number(strike)}, '${safeChurnCombo}')" title="Click to view completed churn log for strike ${Number(strike)} (${safeChurnCombo})">
         ${churnCellContent}
       </td>
-    `;
-
-    bodyHtml += `</tr>`;
+    </tr>`;
   });
 
   tbody.innerHTML = bodyHtml;
@@ -451,31 +626,37 @@ async function openStrategyModal(center, gap, wing) {
   document.getElementById("modal-wing").value = wing;
 
   try {
-    const res = await fetch(`/api/strategy-details?center=${center}&gap=${gap}&wing=${wing}&expiry=${currentTab}`);
+    const modeParam = getEffectiveModeParam();
+    const url = `/api/strategy-details?center=${encodeURIComponent(center)}&gap=${encodeURIComponent(gap)}&wing=${encodeURIComponent(wing)}&expiry=${encodeURIComponent(currentTab)}&mode=${encodeURIComponent(modeParam)}`;
+    const res = await fetch(url, { headers: buildApiHeaders(), cache: "no-store" });
     const data = await res.json();
 
-    document.getElementById("modal-bcmp").textContent = (data.bcmp !== null) ? data.bcmp.toFixed(2) : "-";
-    document.getElementById("modal-scmp").textContent = (data.scmp !== null) ? data.scmp.toFixed(2) : "-";
-    document.getElementById("modal-spread").textContent = (data.spread !== null) ? data.spread.toFixed(2) : "-";
+    const bcmpDisp = formatNum(data.bcmp);
+    const scmpDisp = formatNum(data.scmp);
+    const spreadDisp = formatNum(data.spread);
+
+    document.getElementById("modal-bcmp").textContent = bcmpDisp;
+    document.getElementById("modal-scmp").textContent = scmpDisp;
+    document.getElementById("modal-spread").textContent = spreadDisp;
 
     const legsTbody = document.getElementById("modal-legs-tbody");
     let legsHtml = "";
 
-    data.legs.forEach(leg => {
+    (data.legs || []).forEach(leg => {
       const actionBadge = leg.action === "BUY" ? '<span class="badge-buy">BUY</span>' : '<span class="badge-sell">SELL</span>';
       const bidCheckbox = leg.is_bidding ? '<input type="checkbox" checked disabled>' : '<input type="checkbox" disabled>';
 
       legsHtml += `
         <tr>
-          <td>${leg.leg_number}</td>
-          <td>${leg.option_type}</td>
-          <td>${leg.expiry}</td>
-          <td style="font-weight: 700;">${leg.strike}</td>
+          <td>${Number(leg.leg_number)}</td>
+          <td>${escapeHtml(leg.option_type)}</td>
+          <td>${escapeHtml(leg.expiry)}</td>
+          <td style="font-weight: 700;">${Number(leg.strike)}</td>
           <td>${actionBadge}</td>
-          <td>${leg.ratio}</td>
-          <td style="color: #f43f5e; font-weight: 600;">${leg.bid.toFixed(2)}</td>
-          <td style="color: #10b981; font-weight: 600;">${leg.ask.toFixed(2)}</td>
-          <td>${leg.ltp.toFixed(2)}</td>
+          <td>${Number(leg.ratio)}</td>
+          <td style="color: #f43f5e; font-weight: 600;">${Number(leg.bid).toFixed(2)}</td>
+          <td style="color: #10b981; font-weight: 600;">${Number(leg.ask).toFixed(2)}</td>
+          <td>${Number(leg.ltp).toFixed(2)}</td>
           <td style="text-align: center;">${bidCheckbox}</td>
         </tr>
       `;
@@ -483,16 +664,16 @@ async function openStrategyModal(center, gap, wing) {
 
     legsTbody.innerHTML = legsHtml;
 
-    // Detailed formula explanation
-    if (data.legs.length === 6) {
+    // Detailed formula explanation (handles 0.00 cleanly via formatNum)
+    if (data.legs && data.legs.length === 6) {
       const l = data.legs;
-      document.getElementById("formula-bcmp").textContent = 
+      document.getElementById("formula-bcmp").textContent =
         `BCmp = -(Ask(${l[0].option_type} ${l[0].strike}) - 2*Bid(${l[1].option_type} ${l[1].strike}) + Ask(${l[2].option_type} ${l[2].strike}) + Ask(${l[3].option_type} ${l[3].strike}) - 2*Bid(${l[4].option_type} ${l[4].strike}) + Ask(${l[5].option_type} ${l[5].strike}))\n` +
-        `     = -(${l[0].ask.toFixed(2)} - 2*${l[1].bid.toFixed(2)} + ${l[2].ask.toFixed(2)} + ${l[3].ask.toFixed(2)} - 2*${l[4].bid.toFixed(2)} + ${l[5].ask.toFixed(2)}) = ${data.bcmp ? data.bcmp.toFixed(2) : '-'}`;
+        `     = -(${l[0].ask.toFixed(2)} - 2*${l[1].bid.toFixed(2)} + ${l[2].ask.toFixed(2)} + ${l[3].ask.toFixed(2)} - 2*${l[4].bid.toFixed(2)} + ${l[5].ask.toFixed(2)}) = ${bcmpDisp}`;
 
-      document.getElementById("formula-scmp").textContent = 
+      document.getElementById("formula-scmp").textContent =
         `SCmp = +(Bid(${l[0].option_type} ${l[0].strike}) - 2*Ask(${l[1].option_type} ${l[1].strike}) + Bid(${l[2].option_type} ${l[2].strike}) + Bid(${l[3].option_type} ${l[3].strike}) - 2*Ask(${l[4].option_type} ${l[4].strike}) + Bid(${l[5].option_type} ${l[5].strike}))\n` +
-        `     = +(${l[0].bid.toFixed(2)} - 2*${l[1].ask.toFixed(2)} + ${l[2].bid.toFixed(2)} + ${l[3].bid.toFixed(2)} - 2*${l[4].ask.toFixed(2)} + ${l[5].bid.toFixed(2)}) = ${data.scmp ? data.scmp.toFixed(2) : '-'}`;
+        `     = +(${l[0].bid.toFixed(2)} - 2*${l[1].ask.toFixed(2)} + ${l[2].bid.toFixed(2)} + ${l[3].bid.toFixed(2)} - 2*${l[4].ask.toFixed(2)} + ${l[5].bid.toFixed(2)}) = ${scmpDisp}`;
     }
 
     document.getElementById("strategy-modal").style.display = "flex";
@@ -507,7 +688,9 @@ async function openChurnModal(strike, combo = selectedChurnCombo) {
 
   document.getElementById("churn-modal-subtitle").textContent = `(Strike: ${strike} | Combo: ${combo})`;
   try {
-    const res = await fetch(`/api/strike-swings?strike=${strike}&combo=${combo}`);
+    const modeParam = getEffectiveModeParam();
+    const url = `/api/strike-swings?strike=${encodeURIComponent(strike)}&combo=${encodeURIComponent(combo)}&mode=${encodeURIComponent(modeParam)}`;
+    const res = await fetch(url, { headers: buildApiHeaders(), cache: "no-store" });
     const data = await res.json();
 
     document.getElementById("cm-cycles").textContent = `${data.churn_count || 0} Churns`;
@@ -521,17 +704,17 @@ async function openChurnModal(strike, combo = selectedChurnCombo) {
       data.completed_churns.slice().reverse().forEach(c => {
         html += `
           <tr>
-            <td style="font-weight: 700; color: #fbbf24;">Churn #${c.churn_id}</td>
-            <td style="color: #94a3b8; font-family: monospace;">${c.time}</td>
-            <td style="font-weight: 700; font-family: monospace; color: #10b981;">${c.from_level.toFixed(2)}</td>
-            <td style="font-weight: 700; font-family: monospace; color: #f43f5e;">${c.to_level.toFixed(2)}</td>
-            <td style="color: #38bdf8; font-weight: 700; font-family: monospace;">${c.points.toFixed(2)} pts</td>
+            <td style="font-weight: 700; color: #fbbf24;">Churn #${Number(c.churn_id)}</td>
+            <td style="color: #94a3b8; font-family: monospace;">${escapeHtml(c.time)}</td>
+            <td style="font-weight: 700; font-family: monospace; color: #10b981;">${Number(c.from_level).toFixed(2)}</td>
+            <td style="font-weight: 700; font-family: monospace; color: #f43f5e;">${Number(c.to_level).toFixed(2)}</td>
+            <td style="color: #38bdf8; font-weight: 700; font-family: monospace;">${Number(c.points).toFixed(2)} pts</td>
             <td><span class="badge" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #34d399; font-size: 0.72rem; padding: 2px 6px; border-radius: 3px; font-weight: 700;">ONE CHURN COMPLETE</span></td>
           </tr>
         `;
       });
     } else {
-      const curPhase = data.current_phase || "BUILDING_RANGE";
+      const curPhase = escapeHtml(data.current_phase || "BUILDING_RANGE");
       html = `<tr><td colspan="6" style="text-align: center; color: #94a3b8; padding: 24px; line-height: 1.6;">
         <div style="font-size: 0.95rem; margin-bottom: 6px;">Live Channel: <strong style="color: #10b981;">Highest: ${(data.max_price || 0).toFixed(2)}</strong> &bull; <strong style="color: #f43f5e;">Lowest: ${(data.min_price || 0).toFixed(2)}</strong></div>
         Current Phase: <strong style="color: #fbbf24;">${curPhase}</strong><br>
@@ -555,7 +738,6 @@ function closeChurnModal() {
   if (modal) modal.style.display = "none";
 }
 
-// Close modals on Escape key press
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeModal();
@@ -566,33 +748,60 @@ window.addEventListener("keydown", (e) => {
 async function toggleFeedMode() {
   const btn = document.getElementById("btn-toggle-feed");
   const storedToken = localStorage.getItem("upstox_access_token");
-  const hasAuthError = lastData && lastData.auth_error;
-  const currentlyInSim = forcedSimMode || !storedToken || !!hasAuthError;
+  const isCurrentlyLive = !!(lastData && lastData.feed_mode && lastData.feed_mode.includes("Upstox Live"));
+  const isExpired = !!(lastData && lastData.token_expired);
 
+  // ── Case 1: Localhost WebSocket Server (Stateful Backend) ──────────────────
+  if (wsConnected) {
+    if (isCurrentlyLive) {
+      forcedSimMode = true;
+      localStorage.setItem("butterfly_feed_mode", "sim");
+      try {
+        await fetch("/api/switch-feed?mode=sim", { method: "POST" });
+      } catch (err) {
+        console.error("Failed to switch to simulator:", err);
+      }
+    } else {
+      if (isExpired) {
+        if (btn) { btn.textContent = "Redirecting to Login..."; btn.style.background = "#f59e0b"; }
+        window.location.href = "/login";
+        return;
+      }
+      forcedSimMode = false;
+      localStorage.setItem("butterfly_feed_mode", "live");
+      try {
+        const headers = {};
+        if (storedToken) headers["X-Upstox-Token"] = storedToken;
+        const res = await fetch("/api/switch-feed?mode=upstox", { method: "POST", headers });
+        const result = await res.json();
+        if (result.token_expired || (result.feed_mode && !result.feed_mode.includes("Upstox Live") && !storedToken)) {
+          if (btn) { btn.textContent = "Redirecting to Login..."; btn.style.background = "#f59e0b"; }
+          window.location.href = "/login";
+        }
+      } catch (err) {
+        console.error("Failed to switch to Upstox Live:", err);
+      }
+    }
+    return;
+  }
+
+  // ── Case 2: Vercel Serverless (HTTP Polling) ───────────────────────────────
+  const hasServerToken = !!(lastData && lastData.server_token_configured);
+  const currentlyInSim = forcedSimMode || (!storedToken && !hasServerToken) || isExpired;
   if (currentlyInSim) {
-    // ── Switching FROM Simulator TO Live ───────────────────────────────
-    if (storedToken && !hasAuthError) {
-      // Valid token present — activate live mode
+    if ((storedToken || hasServerToken) && !isExpired) {
       forcedSimMode = false;
       localStorage.setItem("butterfly_feed_mode", "live");
       if (btn) { btn.textContent = "Switch to Sim"; btn.style.background = "#10b981"; }
-
-      // Restart polling with token
-      if (httpPollingInterval) { clearInterval(httpPollingInterval); httpPollingInterval = null; }
       startHttpPolling();
     } else {
-      // Token missing or expired today → redirect to Upstox OAuth login
       if (btn) { btn.textContent = "Redirecting to Login..."; btn.style.background = "#f59e0b"; }
       window.location.href = "/login";
     }
   } else {
-    // ── Switching FROM Live TO Simulator ───────────────────────────────
     forcedSimMode = true;
     localStorage.setItem("butterfly_feed_mode", "sim");
     if (btn) { btn.textContent = "Switch to Live"; btn.style.background = "#2563eb"; }
-
-    // Restart polling in sim mode
-    if (httpPollingInterval) { clearInterval(httpPollingInterval); httpPollingInterval = null; }
     startHttpPolling();
   }
 }
@@ -601,32 +810,24 @@ async function toggleFeedMode() {
 window.addEventListener("storage", (e) => {
   if (e.key === "upstox_access_token" && e.newValue) {
     forcedSimMode = false;
+    localStorage.setItem("butterfly_feed_mode", "live");
     const btn = document.getElementById("btn-toggle-feed");
     if (btn) { btn.textContent = "Switch to Sim"; btn.style.background = "#10b981"; }
-    if (httpPollingInterval) { clearInterval(httpPollingInterval); httpPollingInterval = null; }
-    startHttpPolling();
+    if (!wsConnected) {
+      startHttpPolling();
+    } else {
+      fetch("/api/switch-feed?mode=upstox", {
+        method: "POST",
+        headers: { "X-Upstox-Token": e.newValue }
+      }).catch(() => {});
+    }
   }
 });
 
-// Close modals on backdrop click
 window.addEventListener("DOMContentLoaded", () => {
-  // Set correct button label on page load based on localStorage state
-  const btn = document.getElementById("btn-toggle-feed");
-  const storedToken = localStorage.getItem("upstox_access_token");
-  if (btn) {
-    if (forcedSimMode || !storedToken) {
-      // Currently in sim, button offers to go live
-      btn.textContent = storedToken ? "Switch to Live" : "Login Upstox (Live)";
-      btn.style.background = "#2563eb";
-    } else {
-      // Currently live, button offers to switch to sim
-      btn.textContent = "Switch to Sim";
-      btn.style.background = "#10b981";
-    }
-  }
-
+  syncToggleButton(null);
   connectWebSocket();
-  
+
   const stratModal = document.getElementById("strategy-modal");
   if (stratModal) {
     stratModal.addEventListener("click", (e) => {

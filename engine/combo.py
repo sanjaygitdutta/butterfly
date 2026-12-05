@@ -133,7 +133,8 @@ def generate_6leg_butterfly(center: float, gap: int, wing: int, quotes_map: Dict
             (1 * q4.bid) - (2 * q5.ask) + (1 * q6.bid)
         )
         scmp = round(sell_credit, 2)
-        spread = round(abs(bcmp) - scmp, 2)
+        # Invariant bid-ask spread: buy_cost - sell_credit = (-bcmp) - scmp >= 0
+        spread = round((-bcmp) - scmp, 2)
         
     return ComboResult(
         center=center,

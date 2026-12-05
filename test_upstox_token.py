@@ -1,46 +1,45 @@
 """
-Quick test script to verify Upstox Access Token and API connectivity.
+Quick test script to verify Upstox Access Token and REST API connectivity.
+Uses direct REST requests (does not require upstox-python-sdk).
 """
 import os
 from dotenv import load_dotenv
-import upstox_client
-from upstox_client.rest import ApiException
+from feed.upstox_feed import UpstoxMarketFeed, UpstoxTokenExpiredError, verify_upstox_token
 
 load_dotenv()
 
-access_token = os.getenv("UPSTOX_ACCESS_TOKEN", "")
+access_token = (os.getenv("UPSTOX_ANALYTICS_TOKEN") or os.getenv("UPSTOX_ACCESS_TOKEN") or "").strip()
+
 
 def test_connection():
-    print(f"Testing Upstox token: {access_token[:12]}...{access_token[-8:]}")
-    configuration = upstox_client.Configuration()
-    configuration.access_token = access_token
-    api_client = upstox_client.ApiClient(configuration)
-    
-    # 1. Test User Profile API
-    user_api = upstox_client.UserApi(api_client)
-    try:
-        profile_res = user_api.get_profile("2.0")
-        print("Profile Response Status:", profile_res.status)
-        user_name = profile_res.data.user_name if profile_res.data else "Unknown"
-        user_id = profile_res.data.user_id if profile_res.data else "Unknown"
-        print(f"Successfully authenticated as: {user_name} (ID: {user_id})")
-    except ApiException as e:
-        print(f"User Profile API error: {e}")
+    if not access_token:
+        print("Neither UPSTOX_ANALYTICS_TOKEN nor UPSTOX_ACCESS_TOKEN is set in .env.")
         return False
 
-    # 2. Test Market Quote API on NIFTY index
-    quote_api = upstox_client.MarketQuoteApi(api_client)
+    print(f"Testing Upstox token: {access_token[:12]}...{access_token[-8:]}")
+
+    # 1. Verify User Profile
     try:
-        quote_res = quote_api.get_market_quote_last_traded_price("NSE_INDEX|Nifty 50", "2.0")
-        print("Market Quote API Status:", quote_res.status)
-        if quote_res.data:
-            key = list(quote_res.data.keys())[0]
-            ltp = quote_res.data[key].last_price
-            print(f"Live NIFTY 50 Spot Price from Upstox: {ltp}")
-    except ApiException as e:
+        user_name = verify_upstox_token(access_token, use_cache=False)
+        print(f"Successfully authenticated as: {user_name}")
+    except UpstoxTokenExpiredError as e:
+        print(f"Token expired/unauthorized: {e}")
+        return False
+    except Exception as e:
+        print(f"Profile API error: {e}")
+        return False
+
+    # 2. Fetch live/closing NIFTY 50 Spot via REST LTP endpoint
+    feed = UpstoxMarketFeed(access_token=access_token)
+    try:
+        spot = feed._fetch_spot_rest()
+        print(f"Live NIFTY 50 Spot Price from Upstox: {spot}")
+    except Exception as e:
         print(f"Market Quote API error: {e}")
+        return False
 
     return True
+
 
 if __name__ == "__main__":
     test_connection()

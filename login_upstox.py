@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import json
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from dotenv import set_key
 
 REDIRECT_PORT = 8000
 REDIRECT_URI = f"http://localhost:{REDIRECT_PORT}/callback"
@@ -94,11 +95,13 @@ def main():
         print("\n[Error] Both API Key and API Secret are required to continue.")
         sys.exit(1)
 
-    # 2. Build Upstox Login Dialog URL
-    login_url = (
-        f"https://api.upstox.com/v2/login/authorization/dialog?"
-        f"response_type=code&client_id={api_key}&redirect_uri={urllib.parse.quote(REDIRECT_URI)}"
-    )
+    # 2. Build Upstox Login Dialog URL (properly encodes slashes in redirect_uri)
+    params = urllib.parse.urlencode({
+        "response_type": "code",
+        "client_id": api_key,
+        "redirect_uri": REDIRECT_URI,
+    })
+    login_url = f"https://api.upstox.com/v2/login/authorization/dialog?{params}"
 
     print("\nStarting local listener on http://localhost:8000/callback ...")
     server = HTTPServer(("localhost", REDIRECT_PORT), OAuthCallbackHandler)
@@ -120,13 +123,14 @@ def main():
         print("[Error] Failed to obtain access token. Please verify your API Key and Secret.")
         sys.exit(1)
 
-    # 3. Write directly to .env
-    with open(env_path, "w") as f:
-        f.write("# Upstox API v2 Credentials\n")
-        f.write(f"UPSTOX_API_KEY={api_key}\n")
-        f.write(f"UPSTOX_API_SECRET={api_secret}\n")
-        f.write(f"UPSTOX_REDIRECT_URI={REDIRECT_URI}\n")
-        f.write(f"UPSTOX_ACCESS_TOKEN={token}\n")
+    # 3. Update .env in-place (preserving any custom environment variables)
+    if not os.path.exists(env_path):
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("# Upstox API v2 Credentials\n")
+    set_key(env_path, "UPSTOX_API_KEY", api_key)
+    set_key(env_path, "UPSTOX_API_SECRET", api_secret)
+    set_key(env_path, "UPSTOX_REDIRECT_URI", REDIRECT_URI)
+    set_key(env_path, "UPSTOX_ACCESS_TOKEN", token)
 
     print("\nSUCCESS! Access Token retrieved and saved to .env")
     print(f"Token: {token[:12]}...{token[-8:]}")

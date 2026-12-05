@@ -3,7 +3,7 @@ Configuration settings for Butterfly Pricing Engine.
 """
 import os
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -13,15 +13,21 @@ class UpstoxConfig:
     api_key: str = os.getenv("UPSTOX_API_KEY", "")
     api_secret: str = os.getenv("UPSTOX_API_SECRET", "")
     redirect_uri: str = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/callback")
+    analytics_token: str = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
     access_token: str = os.getenv("UPSTOX_ACCESS_TOKEN", "")
+
+    @property
+    def best_token(self) -> str:
+        """Prefers the 1-year Analytics Token, falling back to daily OAuth access_token."""
+        return (os.getenv("UPSTOX_ANALYTICS_TOKEN") or self.analytics_token or os.getenv("UPSTOX_ACCESS_TOKEN") or self.access_token).strip()
 
 @dataclass
 class EngineConfig:
     symbol: str = "NIFTY"
     strike_step: int = 50
-    center_min: int = 22850
     strikes_above_below: int = 10
     default_lot_size: int = 65
+    default_spot: float = 25299.0
     
     # Strategy Combos: Tuple of (Gap, Wing, Label)
     combos_current: List[Tuple[int, int, str]] = field(default_factory=lambda: [
@@ -69,6 +75,18 @@ class EngineConfig:
         (700, 300, "700/300 nxt"),
         (400, 200, "400/200 nxt"),
     ])
+
+    # ATM-only Sell Signal target levels: base_combo -> (min_trigger, high_target)
+    # Generates a SELL signal ONLY at the ATM strike when SCmp >= min_trigger.
+    sell_signal_targets: Dict[str, Tuple[float, float]] = field(default_factory=lambda: {
+        "700/300": (125.0, 126.0),
+        "900/300": (99.0, 100.0),
+        "1200/400": (130.0, 131.0),
+        "900/400": (174.0, 175.0),
+        "800/300": (108.0, 109.0),
+        "1000/300": (90.0, 91.0),
+        "1500/500": (244.0, 245.0),
+    })
 
 upstox_config = UpstoxConfig()
 engine_config = EngineConfig()

@@ -1,0 +1,5 @@
+# Local development dependencies (includes Upstox Protobuf WebSocket SDK)
+# Do NOT install upstox-python-sdk on Vercel: its PyPI metadata pulls in the
+# obsolete Python-2 `uuid` package, which shadows Python 3.12's stdlib uuid in /var/task/_vendor.
+-r requirements.txt
+upstox-python-sdk>=2.30.0

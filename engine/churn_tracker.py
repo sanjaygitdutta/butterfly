@@ -8,6 +8,7 @@ Tracks:
 - Current Phase (AT_HIGH, DROPPING_TO_LOW, AT_LOW, RISING_TO_HIGH)
 """
 import time
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -30,6 +31,7 @@ class StrikeChurnStats:
     min_price: float = float("inf")       # Lowest Level CMP
     max_price: float = float("-inf")      # Highest Level CMP
     current_price: float = 0.0
+    current_direction: str = "FLAT"       # UP, DOWN, or FLAT
     
     # State tracking
     current_phase: str = "INITIALIZING"   # AT_HIGH, DROPPING_TO_LOW, AT_LOW, RISING_TO_HIGH
@@ -58,6 +60,7 @@ class StrikeChurnStats:
             "combo_label": self.combo_label,
             "churn_count": self.churn_count,
             "current_price": round(self.current_price, 2) if self.current_price else 0.0,
+            "current_direction": self.current_direction,
             "min_price": round(self.min_price, 2) if self.min_price < float("inf") else 0.0,
             "max_price": round(self.max_price, 2) if self.max_price > float("-inf") else 0.0,
             "price_range": self.price_range,
@@ -87,127 +90,145 @@ class ChurnTracker:
         """
         self.band_tolerance = band_tolerance
         self.min_channel_pts = min_reversal_threshold if min_reversal_threshold is not None else min_channel_pts
-        # Key: (combo_label, strike) -> StrikeChurnStats
+        self._lock = threading.RLock()
+        # Primary key: (combo_label, strike) -> StrikeChurnStats
         self.stats: Dict[Tuple[str, float], StrikeChurnStats] = {}
+        # Secondary index: combo_label -> {strike: StrikeChurnStats} for O(1) combo lookups
+        self._by_combo: Dict[str, Dict[float, StrikeChurnStats]] = {}
 
     def update_price(self, combo_label: str, strike: float, price: float):
         if price is None or price == 0:
             return
             
-        key = (combo_label, strike)
-        if key not in self.stats:
-            stats = StrikeChurnStats(
-                strike=strike,
-                combo_label=combo_label,
-                min_price=price,
-                max_price=price,
-                current_price=price,
-                high_watermark=price,
-                low_watermark=price
-            )
-            self.stats[key] = stats
-            return
-
-        stats = self.stats[key]
-        stats.current_price = price
-        
-        # 1. Update session absolute extremes
-        if price < stats.min_price:
-            stats.min_price = price
-        if price > stats.max_price:
-            stats.max_price = price
-
-        channel_range = stats.max_price - stats.min_price
-        now = time.time()
-
-        # If channel is too narrow, still building initial range
-        if channel_range < self.min_channel_pts:
-            stats.current_phase = "BUILDING_RANGE"
-            stats.high_watermark = stats.max_price
-            return
-
-        # 2. Check if price is at / testing the Highest Level (Peak zone)
-        # Price is within band_tolerance of highest level
-        is_at_highest = (price >= (stats.max_price - self.band_tolerance))
-        
-        # Check if price is at / hitting the Lowest Level (Trough zone)
-        is_at_lowest = (price <= (stats.min_price + self.band_tolerance))
-
-        if is_at_highest:
-            stats.current_phase = "AT_HIGH"
-            stats.armed_from_high = True
-            if price >= stats.high_watermark or not stats.high_timestamp:
-                stats.high_watermark = price
-                stats.high_timestamp = now
-
-        elif stats.armed_from_high:
-            # Price has left the highest level
-            drop_from_peak = stats.high_watermark - price
-            
-            # Case A: Price hits the Lowest Level -> ONE CHURN IS OFFICIALLY COMPLETED!
-            if is_at_lowest and drop_from_peak >= self.min_channel_pts:
-                time_str = time.strftime("%H:%M:%S", time.localtime(now))
-                pts = round(stats.high_watermark - price, 2)
-                dur = round(now - stats.high_timestamp, 1) if stats.high_timestamp else 0.0
-
-                stats.churn_count += 1
-                churn_event = CompletedChurn(
-                    churn_id=stats.churn_count,
-                    timestamp=now,
-                    time_str=time_str,
-                    from_level=round(stats.high_watermark, 2),
-                    to_level=round(price, 2),
-                    points=pts,
-                    cycle_type="HIGH -> LOW",
-                    duration_sec=dur
+        with self._lock:
+            key = (combo_label, strike)
+            if key not in self.stats:
+                stats = StrikeChurnStats(
+                    strike=strike,
+                    combo_label=combo_label,
+                    min_price=price,
+                    max_price=price,
+                    current_price=price,
+                    high_watermark=price,
+                    low_watermark=price
                 )
-                stats.completed_churns.append(churn_event)
+                self.stats[key] = stats
+                self._by_combo.setdefault(combo_label, {})[strike] = stats
+                return
 
-                # Reset state at bottom
-                stats.armed_from_high = False
-                stats.high_watermark = 0.0
-                stats.high_timestamp = 0.0
-                stats.current_phase = "AT_LOW"
+            stats = self.stats[key]
+            prev_price = stats.current_price
+            if price > prev_price + 1e-6:
+                stats.current_direction = "UP"
+            elif price < prev_price - 1e-6:
+                stats.current_direction = "DOWN"
+            stats.current_price = price
             
-            # Case B: Price is on its way down towards lowest level
-            elif drop_from_peak >= 0.40:
-                stats.current_phase = "DROPPING_TO_LOW"
+            # 1. Update session absolute extremes
+            if price < stats.min_price:
+                stats.min_price = price
+            if price > stats.max_price:
+                stats.max_price = price
 
-        elif is_at_lowest:
-            stats.current_phase = "AT_LOW"
+            channel_range = stats.max_price - stats.min_price
+            now = time.time()
 
-        else:
-            # In-between levels
-            if stats.current_phase == "AT_LOW" and (price > stats.min_price + 0.40):
-                stats.current_phase = "RISING_TO_HIGH"
+            # If channel is too narrow, still building initial range
+            if channel_range < self.min_channel_pts:
+                stats.current_phase = "BUILDING_RANGE"
+                stats.high_watermark = stats.max_price
+                return
 
-    def get_stats_for_combo(self, combo_label: str) -> List[dict]:
-        res = []
-        for (c_label, strike), stats in self.stats.items():
-            if c_label == combo_label:
-                res.append(stats.to_dict())
+            # 2. Check if price is at / testing the Highest Level (Peak zone)
+            is_at_highest = (price >= (stats.max_price - self.band_tolerance))
+            
+            # Check if price is at / hitting the Lowest Level (Trough zone)
+            is_at_lowest = (price <= (stats.min_price + self.band_tolerance))
+
+            if is_at_highest:
+                stats.current_phase = "AT_HIGH"
+                stats.armed_from_high = True
+                if price >= stats.high_watermark or not stats.high_timestamp:
+                    stats.high_watermark = price
+                    stats.high_timestamp = now
+
+            elif stats.armed_from_high:
+                # Price has left the highest level
+                drop_from_peak = stats.high_watermark - price
+                
+                # Case A: Price hits the Lowest Level -> ONE CHURN IS OFFICIALLY COMPLETED!
+                if is_at_lowest and drop_from_peak >= self.min_channel_pts:
+                    time_str = time.strftime("%H:%M:%S", time.localtime(now))
+                    pts = round(stats.high_watermark - price, 2)
+                    dur = round(now - stats.high_timestamp, 1) if stats.high_timestamp else 0.0
+
+                    stats.churn_count += 1
+                    churn_event = CompletedChurn(
+                        churn_id=stats.churn_count,
+                        timestamp=now,
+                        time_str=time_str,
+                        from_level=round(stats.high_watermark, 2),
+                        to_level=round(price, 2),
+                        points=pts,
+                        cycle_type="HIGH -> LOW",
+                        duration_sec=dur
+                    )
+                    stats.completed_churns.append(churn_event)
+
+                    # Reset state at bottom
+                    stats.armed_from_high = False
+                    stats.high_watermark = 0.0
+                    stats.high_timestamp = 0.0
+                    stats.current_phase = "AT_LOW"
+                
+                # Case B: Price is on its way down towards lowest level
+                elif drop_from_peak >= 0.40:
+                    stats.current_phase = "DROPPING_TO_LOW"
+
+            elif is_at_lowest:
+                stats.current_phase = "AT_LOW"
+
+            else:
+                # In-between levels
+                if stats.current_phase == "AT_LOW" and (price > stats.min_price + 0.40):
+                    stats.current_phase = "RISING_TO_HIGH"
+
+    def get_strike_stat(self, combo_label: str, strike: float) -> Optional[dict]:
+        with self._lock:
+            stats = self._by_combo.get(combo_label, {}).get(strike)
+            return stats.to_dict() if stats else None
+
+    def get_stats_for_combo(self, combo_label: str, limit: Optional[int] = None) -> List[dict]:
+        with self._lock:
+            combo_map = self._by_combo.get(combo_label)
+            if not combo_map:
+                return []
+            res = [stats.to_dict() for stats in combo_map.values()]
         res.sort(key=lambda x: (x["churn_count"], x["price_range"]), reverse=True)
-        return res
+        return res[:limit] if limit is not None else res
 
     def get_all_active_churns(self, active_centers: List[float], combo_label: str = "500/200") -> List[dict]:
-        res = []
-        for center in active_centers:
-            key = (combo_label, center)
-            if key in self.stats:
-                res.append(self.stats[key].to_dict())
-            else:
-                res.append({
-                    "strike": center,
-                    "combo_label": combo_label,
-                    "churn_count": 0,
-                    "current_price": 0.0,
-                    "min_price": 0.0,
-                    "max_price": 0.0,
-                    "price_range": 0.0,
-                    "current_phase": "INITIALIZING",
-                    "armed_from_high": False,
-                    "high_watermark": 0.0,
-                    "avg_points": 0.0,
-                    "completed_churns": []
-                })
-        return res
+        with self._lock:
+            combo_map = self._by_combo.get(combo_label, {})
+            res = []
+            for center in active_centers:
+                stats = combo_map.get(center)
+                if stats is not None:
+                    res.append(stats.to_dict())
+                else:
+                    res.append({
+                        "strike": center,
+                        "combo_label": combo_label,
+                        "churn_count": 0,
+                        "current_price": 0.0,
+                        "current_direction": "FLAT",
+                        "min_price": 0.0,
+                        "max_price": 0.0,
+                        "price_range": 0.0,
+                        "current_phase": "INITIALIZING",
+                        "armed_from_high": False,
+                        "high_watermark": 0.0,
+                        "avg_points": 0.0,
+                        "completed_churns": []
+                    })
+            return res
