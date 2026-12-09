@@ -877,3 +877,142 @@ td.straddle-cell {
   font-weight: bold;
 }
 
+/* Welcome Passcode Lock Screen */
+.lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: radial-gradient(circle at top, #132038 0%, #0a0e17 65%, #060910 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.lock-card {
+  width: 100%;
+  max-width: 390px;
+  background: rgba(18, 24, 38, 0.96);
+  border: 1px solid #26354d;
+  border-top: 3px solid #3b82f6;
+  border-radius: 14px;
+  padding: 36px 28px 32px;
+  text-align: center;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(59, 130, 246, 0.12);
+}
+
+.lock-eyebrow {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 1.6px;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  padding: 4px 10px;
+  border-radius: 999px;
+  margin-bottom: 14px;
+}
+
+.lock-title {
+  font-size: 1.45rem;
+  font-weight: 800;
+  color: #f8fafc;
+  letter-spacing: 0.3px;
+  margin-bottom: 8px;
+}
+
+.lock-subtitle {
+  font-size: 0.84rem;
+  color: #94a3b8;
+  line-height: 1.45;
+  margin-bottom: 24px;
+}
+
+.lock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lock-input {
+  width: 100%;
+  background: #0a0e17;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  color: #f8fafc;
+  font-family: 'JetBrains Mono', 'Courier New', monospace;
+  font-size: 1.7rem;
+  font-weight: 700;
+  letter-spacing: 14px;
+  text-align: center;
+  padding: 12px 10px 12px 24px;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.lock-input:focus {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+}
+
+.lock-error {
+  min-height: 18px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #f43f5e;
+}
+
+.lock-submit-btn {
+  width: 100%;
+  background: #2563eb;
+  border: 1px solid #3b82f6;
+  color: #ffffff;
+  font-size: 0.9rem;
+  font-weight: 700;
+  padding: 11px 16px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.18s, transform 0.1s;
+}
+
+.lock-submit-btn:hover {
+  background: #1d4ed8;
+}
+
+.lock-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.lock-header-btn {
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid #475569;
+  color: #cbd5e1;
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.lock-header-btn:hover {
+  background: #334155;
+  border-color: #94a3b8;
+  color: #ffffff;
+}
+
+@keyframes lock-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(8px); }
+  60% { transform: translateX(-6px); }
+  80% { transform: translateX(6px); }
+}
+
+.lock-card.shake {
+  animation: lock-shake 0.35s ease-in-out;
+}
+
+

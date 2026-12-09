@@ -4,9 +4,33 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>6L butterfly</title>
-  <link rel="stylesheet" href="/static/style.css?v=4.3">
+  <link rel="stylesheet" href="/static/style.css?v=4.4">
 </head>
 <body>
+
+  <!-- Welcome Screen Passcode Lock -->
+  <div id="welcome-lock-screen" class="lock-overlay">
+    <div id="lock-card" class="lock-card">
+      <div class="lock-eyebrow">NIFTY 50 OPTIONS ENGINE</div>
+      <h1 class="lock-title">Welcome to 6L butterfly</h1>
+      <p class="lock-subtitle">Enter your 4-digit passcode to unlock the live pricing matrix.</p>
+      <form id="lock-form" class="lock-form" onsubmit="event.preventDefault(); submitPasscode();">
+        <input
+          type="password"
+          id="lock-passcode-input"
+          class="lock-input"
+          inputmode="numeric"
+          pattern="[0-9]*"
+          maxlength="4"
+          autocomplete="off"
+          placeholder="----"
+          aria-label="4-digit passcode"
+        />
+        <div id="lock-error" class="lock-error" role="alert"></div>
+        <button type="submit" id="lock-submit-btn" class="lock-submit-btn">Unlock Dashboard</button>
+      </form>
+    </div>
+  </div>
 
   <header>
     <div class="brand">
@@ -26,8 +50,9 @@
         <span class="ticker-label">Feed Status</span>
         <span id="ws-status" class="ticker-value" style="color: #10b981;">Connecting...</span>
       </div>
-      <div class="ticker-item" style="padding-left: 8px;">
+      <div class="ticker-item" style="padding-left: 8px; flex-direction: row; align-items: center; gap: 8px;">
         <button id="btn-toggle-feed" class="feed-toggle-btn" onclick="toggleFeedMode()" title="Toggle between Simulator and Upstox Live">Switch Mode</button>
+        <button id="btn-lock-app" class="lock-header-btn" onclick="lockDashboard()" title="Lock dashboard">Lock</button>
       </div>
     </div>
   </header>
@@ -221,6 +246,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=4.3"></script>
+  <script src="/static/app.js?v=4.4"></script>
 </body>
 </html>

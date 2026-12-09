@@ -22,6 +22,8 @@ function isLocalhostHost() {
 // Chained setTimeout polling state (prevents overlapping in-flight requests)
 let pollTimerId = null;
 let pollGeneration = 0;
+let isAppUnlocked = false;
+let isUnlockSubmitting = false;
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -207,6 +209,11 @@ function startHttpPolling() {
         cache: "no-store"
       });
       if (gen !== pollGeneration || wsConnected) return;
+
+      if (res.status === 401) {
+        showLockScreen("Session locked. Enter passcode to continue.");
+        return;
+      }
 
       if (res.ok) {
         const data = await res.json();
@@ -843,9 +850,126 @@ window.addEventListener("storage", (e) => {
   }
 });
 
+function showLockScreen(errorMsg = "") {
+  isAppUnlocked = false;
+  stopHttpPolling();
+  if (ws) {
+    try { ws.close(); } catch (e) {}
+    ws = null;
+  }
+  wsConnected = false;
+
+  const overlay = document.getElementById("welcome-lock-screen");
+  const errEl = document.getElementById("lock-error");
+  const input = document.getElementById("lock-passcode-input");
+  if (overlay) overlay.style.display = "flex";
+  if (errEl) errEl.textContent = errorMsg || "";
+  if (input) {
+    input.value = "";
+    setTimeout(() => input.focus(), 50);
+  }
+}
+
+function hideLockScreenAndStart() {
+  isAppUnlocked = true;
+  const overlay = document.getElementById("welcome-lock-screen");
+  const errEl = document.getElementById("lock-error");
+  if (overlay) overlay.style.display = "none";
+  if (errEl) errEl.textContent = "";
+  syncToggleButton(lastData);
+  connectWebSocket();
+}
+
+async function submitPasscode() {
+  if (isUnlockSubmitting) return;
+  const input = document.getElementById("lock-passcode-input");
+  const errEl = document.getElementById("lock-error");
+  const btn = document.getElementById("lock-submit-btn");
+  const card = document.getElementById("lock-card");
+  if (!input) return;
+
+  const code = (input.value || "").trim();
+  if (!code) {
+    if (errEl) errEl.textContent = "Please enter the 4-digit passcode.";
+    input.focus();
+    return;
+  }
+
+  isUnlockSubmitting = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Verifying...";
+  }
+  if (errEl) errEl.textContent = "";
+
+  try {
+    const res = await fetch("/api/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({ passcode: code }),
+      cache: "no-store"
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.unlocked) {
+      hideLockScreenAndStart();
+    } else {
+      if (errEl) errEl.textContent = data.error || "Incorrect passcode. Please try again.";
+      if (card) {
+        card.classList.remove("shake");
+        void card.offsetWidth;
+        card.classList.add("shake");
+      }
+      input.value = "";
+      input.focus();
+    }
+  } catch (err) {
+    if (errEl) errEl.textContent = "Connection error. Please try again.";
+  } finally {
+    isUnlockSubmitting = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Unlock Dashboard";
+    }
+  }
+}
+
+async function lockDashboard() {
+  try {
+    await fetch("/api/lock", { method: "POST", cache: "no-store" });
+  } catch (e) {}
+  showLockScreen("");
+}
+
+async function checkAuthAndBoot() {
+  try {
+    const res = await fetch("/api/auth-status", { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.unlocked) {
+        hideLockScreenAndStart();
+        return;
+      }
+    }
+  } catch (e) {}
+  showLockScreen("");
+}
+
 window.addEventListener("DOMContentLoaded", () => {
   syncToggleButton(null);
-  connectWebSocket();
+
+  const lockInput = document.getElementById("lock-passcode-input");
+  if (lockInput) {
+    lockInput.addEventListener("input", () => {
+      lockInput.value = lockInput.value.replace(/\D/g, "").slice(0, 4);
+      const errEl = document.getElementById("lock-error");
+      if (errEl && lockInput.value.length > 0) errEl.textContent = "";
+      if (lockInput.value.length === 4) {
+        submitPasscode();
+      }
+    });
+  }
+
+  checkAuthAndBoot();
 
   const stratModal = document.getElementById("strategy-modal");
   if (stratModal) {

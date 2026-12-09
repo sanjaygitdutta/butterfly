@@ -4,11 +4,13 @@ Supports both stateful localhost WebSocket streaming and stateless Vercel server
 """
 import asyncio
 import hashlib
+import hmac
 import html
 import json
 import os
 import secrets
 import threading
+import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Tuple
@@ -58,6 +60,58 @@ _MAX_VERCEL_SESSIONS = 16
 
 def _is_vercel_env() -> bool:
     return bool(os.getenv("VERCEL"))
+
+
+LOCK_COOKIE_NAME = "butterfly_lock_session"
+LOCK_SESSION_TTL_SEC = 86400  # 24 hours max validity per signed session cookie
+
+
+def _get_app_passcode() -> str:
+    return (os.getenv("APP_PASSCODE") or engine_config.app_passcode or "6262").strip()
+
+
+def _lock_signing_key() -> bytes:
+    # Deterministic across serverless Lambda instances so unlocked cookies stay valid
+    material = (
+        os.getenv("APP_PASSCODE_SECRET", "")
+        or os.getenv("UPSTOX_API_SECRET", "")
+        or "butterfly-6l-lock-key-v1"
+    ) + ":" + _get_app_passcode()
+    return hashlib.sha256(material.encode("utf-8")).digest()
+
+
+def _create_lock_cookie_value() -> str:
+    issued = str(int(time.time()))
+    sig = hmac.new(_lock_signing_key(), issued.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{issued}.{sig}"
+
+
+def _is_lock_cookie_valid(cookie_val: Optional[str]) -> bool:
+    if not cookie_val or "." not in cookie_val:
+        return False
+    parts = cookie_val.split(".", 1)
+    if len(parts) != 2:
+        return False
+    issued_str, sig = parts
+    if not issued_str.isdigit():
+        return False
+    issued_ts = int(issued_str)
+    if abs(time.time() - issued_ts) > LOCK_SESSION_TTL_SEC:
+        return False
+    expected = hmac.new(_lock_signing_key(), issued_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _is_request_unlocked(request: Request) -> bool:
+    return _is_lock_cookie_valid(request.cookies.get(LOCK_COOKIE_NAME))
+
+
+def _locked_response() -> JSONResponse:
+    return JSONResponse(
+        content={"locked": True, "error": "Dashboard is locked. Enter passcode to unlock."},
+        status_code=401,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _short_token_id(token: str) -> str:
@@ -508,12 +562,65 @@ def _build_state_payload(
     }
 
 
+@app.get("/api/auth-status")
+def get_auth_status(request: Request):
+    return JSONResponse(
+        content={"unlocked": _is_request_unlocked(request)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/unlock")
+async def unlock_dashboard(request: Request):
+    passcode = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            passcode = str(body.get("passcode", "") or "").strip()
+    except Exception:
+        passcode = str(request.query_params.get("passcode", "") or "").strip()
+
+    expected = _get_app_passcode()
+    if not passcode or not hmac.compare_digest(passcode, expected):
+        return JSONResponse(
+            content={"unlocked": False, "error": "Incorrect passcode. Please try again."},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    resp = JSONResponse(
+        content={"unlocked": True},
+        headers={"Cache-Control": "no-store"},
+    )
+    # Session cookie (clears when browser closes; persists across tab refreshes)
+    resp.set_cookie(
+        key=LOCK_COOKIE_NAME,
+        value=_create_lock_cookie_value(),
+        httponly=True,
+        samesite="lax",
+        secure=_is_vercel_env(),
+    )
+    return resp
+
+
+@app.post("/api/lock")
+def lock_dashboard():
+    resp = JSONResponse(
+        content={"unlocked": False},
+        headers={"Cache-Control": "no-store"},
+    )
+    resp.delete_cookie(LOCK_COOKIE_NAME)
+    return resp
+
+
 @app.post("/api/switch-feed")
 def switch_feed(request: Request, mode: str = "sim", token: Optional[str] = None):
     """
     Switch feed mode on localhost (persists in server process).
     On Vercel, validates the requested mode/token statelessly.
     """
+    if not _is_request_unlocked(request):
+        return _locked_response()
     req_token = _extract_request_token(request, token)
     if _is_vercel_env():
         _, _, eff_mode, eff_err, is_exp = _resolve_vercel_state(mode=mode, req_token=req_token, fetch_quotes=False)
@@ -539,6 +646,8 @@ def get_strategy_details(
     """
     Returns exact 6 legs and price computation for the 'Add Strategy' modal.
     """
+    if not _is_request_unlocked(request):
+        return _locked_response()
     if _is_vercel_env():
         req_token = _extract_request_token(request, token)
         target_matrix, _, _, _, _ = _resolve_vercel_state(mode=mode, req_token=req_token, fetch_quotes=False)
@@ -586,6 +695,8 @@ def get_churn_stats(
     mode: Optional[str] = None,
     token: Optional[str] = None,
 ):
+    if not _is_request_unlocked(request):
+        return _locked_response()
     if _is_vercel_env():
         req_token = _extract_request_token(request, token)
         target_matrix, _, _, _, _ = _resolve_vercel_state(mode=mode, req_token=req_token, fetch_quotes=False)
@@ -608,6 +719,8 @@ def get_strike_swings(
     mode: Optional[str] = None,
     token: Optional[str] = None,
 ):
+    if not _is_request_unlocked(request):
+        return _locked_response()
     if _is_vercel_env():
         req_token = _extract_request_token(request, token)
         target_matrix, _, _, _, _ = _resolve_vercel_state(mode=mode, req_token=req_token, fetch_quotes=False)
@@ -637,6 +750,8 @@ def get_matrix_state(request: Request, mode: Optional[str] = None, token: Option
     Returns the current matrix state.
     Tokens should be passed via Authorization: Bearer or X-Upstox-Token header.
     """
+    if not _is_request_unlocked(request):
+        return _locked_response()
     req_token = _extract_request_token(request, token)
 
     if _is_vercel_env():
@@ -667,6 +782,10 @@ async def websocket_endpoint(websocket: WebSocket):
     # On Vercel serverless, reject WebSockets so clients immediately use
     # isolated /api/matrix-state HTTP polling with UPSTOX_ANALYTICS_TOKEN.
     if _is_vercel_env():
+        await websocket.close(code=1008)
+        return
+
+    if not _is_lock_cookie_valid(websocket.cookies.get(LOCK_COOKIE_NAME)):
         await websocket.close(code=1008)
         return
 

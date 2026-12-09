@@ -28,9 +28,11 @@ class EngineConfig:
     strikes_above_below: int = 10
     default_lot_size: int = 65
     default_spot: float = 25299.0
+    app_passcode: str = os.getenv("APP_PASSCODE", "6262")
     
     # Strategy Combos: Tuple of (Gap, Wing, Label)
     combos_current: List[Tuple[int, int, str]] = field(default_factory=lambda: [
+        (1200, 400, "1200/400"),
         (1000, 500, "1000/500"),
         (1000, 400, "1000/400"),
         (1000, 300, "1000/300"),
@@ -43,6 +45,7 @@ class EngineConfig:
         (600, 200, "600/200"),
         (500, 200, "500/200"),
         (400, 200, "400/200"),
+        (400, 150, "400/150"),
     ])
     
     combos_next: List[Tuple[int, int, str]] = field(default_factory=lambda: [

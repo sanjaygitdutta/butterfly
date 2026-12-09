@@ -252,8 +252,10 @@ def test_upstox_rest_parsing_and_auth():
     print("[PASS] UpstoxMarketFeed REST snapshot, instrument_token resolution, off-market fallback")
 
 
-def _asgi_request(app, method: str, path: str, query: str = "", headers=None):
-    headers = headers or {}
+def _asgi_request(app, method: str, path: str, query: str = "", headers=None, body: bytes = b""):
+    headers = dict(headers or {})
+    if body and "content-length" not in {k.lower() for k in headers}:
+        headers["Content-Length"] = str(len(body))
     raw_headers = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
     status_holder = {}
     body_chunks = []
@@ -265,7 +267,7 @@ def _asgi_request(app, method: str, path: str, query: str = "", headers=None):
             nonlocal sent_req
             if not sent_req:
                 sent_req = True
-                return {"type": "http.request", "body": b"", "more_body": False}
+                return {"type": "http.request", "body": body, "more_body": False}
             return {"type": "http.disconnect"}
 
         async def send(event):
@@ -300,22 +302,57 @@ def test_vercel_fastapi_endpoints_and_security():
     os.environ["VERCEL"] = "1"
     from api.index import app
 
-    # 1. Core HTML & static assets
+    # 1. Core HTML & static assets (lock screen rendered in HTML)
     st, _, body = _asgi_request(app, "GET", "/")
-    assert st == 200 and b"6L butterfly" in body
+    assert st == 200 and b"6L butterfly" in body and b"welcome-lock-screen" in body
     st, _, _ = _asgi_request(app, "GET", "/favicon.ico")
     assert st == 200
     st, _, js_body = _asgi_request(app, "GET", "/static/app.js")
     assert st == 200 and b"X-Upstox-Token" in js_body
 
-    # 2. Simulator matrix state
-    st, hdrs, body = _asgi_request(app, "GET", "/api/matrix-state", "mode=sim")
+    # 1b. Passcode Lock Screen API enforcement (default passcode 6262)
+    st, _, auth_body = _asgi_request(app, "GET", "/api/auth-status")
+    assert st == 200 and json.loads(auth_body)["unlocked"] is False
+
+    # Protected endpoints must reject unauthenticated calls with 401
+    st, _, locked_body = _asgi_request(app, "GET", "/api/matrix-state", "mode=sim")
+    assert st == 401 and json.loads(locked_body)["locked"] is True
+
+    # Wrong passcode rejected
+    st, _, wrong_body = _asgi_request(
+        app, "POST", "/api/unlock",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"passcode": "1111"}).encode(),
+    )
+    assert st == 401 and json.loads(wrong_body)["unlocked"] is False
+
+    # Correct passcode 6262 unlocks and issues signed HttpOnly session cookie
+    st, unlock_hdrs, ok_body = _asgi_request(
+        app, "POST", "/api/unlock",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"passcode": "6262"}).encode(),
+    )
+    assert st == 200 and json.loads(ok_body)["unlocked"] is True
+    set_cookie = unlock_hdrs.get("set-cookie", "")
+    assert "butterfly_lock_session=" in set_cookie
+    lock_cookie = set_cookie.split(";", 1)[0]
+    auth_cookie_hdr = {"Cookie": lock_cookie}
+
+    st, _, auth_body = _asgi_request(app, "GET", "/api/auth-status", headers=auth_cookie_hdr)
+    assert st == 200 and json.loads(auth_body)["unlocked"] is True
+
+    # 2. Simulator matrix state (with unlocked cookie) + verify 1200/400 and 400/150 in Current Expiry
+    st, hdrs, body = _asgi_request(app, "GET", "/api/matrix-state", "mode=sim", headers=auth_cookie_hdr)
     assert st == 200 and hdrs.get("cache-control") == "no-store"
     data = json.loads(body)
     assert data["feed_mode"] == "Simulator"
     assert data["token_expired"] is False
     assert len(data["current"]) == 21
-    assert len(data["combos_current"]) == 12
+    assert len(data["combos_current"]) == 14
+    assert "1200/400" in data["combos_current"]
+    assert "400/150" in data["combos_current"]
+    assert isinstance(data["current"][10]["1200/400_BCmp"], float)
+    assert isinstance(data["current"][10]["400/150_BCmp"], float)
     assert len(data["combos_next"]) == 28
 
     # 3. Live matrix state via X-Upstox-Token header (verifying real spot isn't overwritten!)
@@ -350,7 +387,7 @@ def test_vercel_fastapi_endpoints_and_security():
     with patch("feed.upstox_feed.requests.get", side_effect=fake_get):
         st, _, body = _asgi_request(
             app, "GET", "/api/matrix-state", "mode=live",
-            headers={"X-Upstox-Token": "test-live-header-token"},
+            headers={"X-Upstox-Token": "test-live-header-token", "Cookie": lock_cookie},
         )
         assert st == 200
         live_data = json.loads(body)
@@ -362,13 +399,14 @@ def test_vercel_fastapi_endpoints_and_security():
 
         # Strategy details returns real expiry & lot size
         st, _, strat_body = _asgi_request(
-            app, "GET", "/api/strategy-details", "center=25400&gap=500&wing=200&expiry=current&mode=live",
-            headers={"X-Upstox-Token": "test-live-header-token"},
+            app, "GET", "/api/strategy-details", "center=25400&gap=400&wing=150&expiry=current&mode=live",
+            headers={"X-Upstox-Token": "test-live-header-token", "Cookie": lock_cookie},
         )
         assert st == 200
         strat = json.loads(strat_body)
         assert strat["expiry_date"] == "2026-12-10"
         assert strat["legs"][0]["expiry"] == "2026-12-10"
+        assert [int(leg["strike"]) for leg in strat["legs"]] == [25050, 25200, 25350, 25450, 25600, 25750]
 
     # 3b. Auto-live on Vercel using server UPSTOX_ANALYTICS_TOKEN (zero browser login/header!)
     _PROFILE_CACHE.clear()
@@ -381,7 +419,7 @@ def test_vercel_fastapi_endpoints_and_security():
             return fake_get(url, params=params, headers=headers, timeout=timeout)
 
         with patch("feed.upstox_feed.requests.get", side_effect=fake_analytics_get):
-            st, _, body = _asgi_request(app, "GET", "/api/matrix-state", "mode=live")
+            st, _, body = _asgi_request(app, "GET", "/api/matrix-state", "mode=live", headers=auth_cookie_hdr)
             assert st == 200
             an_data = json.loads(body)
             assert an_data["feed_mode"] == "Upstox Live (Analytics)"
@@ -391,10 +429,15 @@ def test_vercel_fastapi_endpoints_and_security():
         os.environ.pop("UPSTOX_ANALYTICS_TOKEN", None)
 
     # 4. Strike swings returns completed_churns key even when empty
-    st, _, swing_body = _asgi_request(app, "GET", "/api/strike-swings", "strike=99999&combo=500/200&mode=sim")
+    st, _, swing_body = _asgi_request(app, "GET", "/api/strike-swings", "strike=99999&combo=500/200&mode=sim", headers=auth_cookie_hdr)
     assert st == 200
     swing = json.loads(swing_body)
     assert "completed_churns" in swing
+
+    # 4b. Lock endpoint clears cookie
+    st, lock_hdrs, lock_res_body = _asgi_request(app, "POST", "/api/lock", headers=auth_cookie_hdr)
+    assert st == 200 and json.loads(lock_res_body)["unlocked"] is False
+    assert "butterfly_lock_session=" in lock_hdrs.get("set-cookie", "")
 
     # 5. OAuth CSRF state validation on /login & /callback
     os.environ["UPSTOX_API_KEY"] = "test-key"
@@ -421,6 +464,7 @@ def test_atm_only_sell_signals():
         ("700/300", 124.95, 125.0, 126.0),
         ("700/300 nxt", 124.95, 125.0, 126.0),
         ("900/300", 98.95, 99.0, 100.0),
+        ("1200/400", 129.95, 130.0, 131.0),
         ("1200/400 nxt", 129.95, 130.0, 131.0),
         ("900/400", 173.95, 174.0, 175.0),
         ("800/300", 107.95, 108.0, 109.0),
